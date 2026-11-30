@@ -10,6 +10,7 @@ from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 import numpy as np
 import pandas as pd
+from PIL import Image
 import streamlit as st
 from huggingface_hub import HfApi
 
@@ -51,7 +52,113 @@ if not check_password():
     st.stop()
 
 
-# --- 2. Hugging Face Private Dataset 수치 데이터 전송 모듈 ---
+# --- 세션 상태 초기화 ---
+if "subject_id" not in st.session_state:
+    st.session_state["subject_id"] = ""
+if "session_label" not in st.session_state:
+    st.session_state["session_label"] = "사전 측정 (Pre)"
+
+
+# --- 2. 예시 시연 애니메이션(GIF) 생성기 ---
+@st.cache_data
+def generate_demo_gif(sport):
+    """예시 MP4 파일이 없을 때 첫 페이지에 보여줄 관절 분석 시연 영상을 생성합니다."""
+    w, h = 520, 340
+    frames = []
+    num_frames = 36
+
+    for i in range(num_frames):
+        phase = (i / num_frames) * 2 * np.pi
+        canvas = np.full((h, w, 3), (24, 28, 36), dtype=np.uint8)
+
+        if sport == "squat":
+            # 지면 기준선
+            cv2.line(canvas, (40, 295), (480, 295), (90, 100, 115), 2)
+            depth = (1 - np.cos(phase)) / 2  # 0(직립) ~ 1(최저 하강)
+            ankle = (260, 290)
+            knee = (int(260 + 48 * depth), int(215 + 22 * depth))
+            hip = (int(255 - 52 * depth), int(145 + 78 * depth))
+            shoulder = (int(255 - 18 * depth), int(72 + 88 * depth))
+            head = (shoulder[0] + 5, shoulder[1] - 26)
+
+            pts = [head, shoulder, hip, knee, ankle]
+            for p1, p2 in zip(pts[:-1], pts[1:]):
+                cv2.line(canvas, p1, p2, (0, 255, 180), 4)
+            for p in [shoulder, hip, knee, ankle]:
+                cv2.circle(canvas, p, 7, (255, 110, 60), -1)
+
+            knee_angle = 174.0 - 86.0 * depth
+            torso_lean = 8.0 + 20.0 * depth
+            stage = "DOWN" if knee_angle < 115 else "UP"
+
+            cv2.rectangle(canvas, (15, 15), (305, 105), (15, 18, 24), -1)
+            cv2.putText(canvas, f"DEMO | Squat ({stage})", (25, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 180), 2)
+            cv2.putText(canvas, f"Knee Angle: {knee_angle:.1f} deg", (25, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+            cv2.putText(canvas, f"Torso Lean: {torso_lean:.1f} deg", (25, 95), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 210, 80), 2)
+
+        elif sport == "swimming":
+            # 수면 기준선
+            cv2.line(canvas, (30, 155), (490, 155), (255, 180, 60), 2)
+            cv2.putText(canvas, "Water Surface", (385, 147), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 180, 60), 1)
+
+            ankle = (95, 182 + int(8 * np.sin(phase * 2)))
+            knee = (165, 176 + int(5 * np.sin(phase * 2)))
+            hip = (235, 170)
+            shoulder = (335, 162)
+            head = (375, 158)
+
+            # 팔 스트로크 (하이엘보우 풀 동작 시뮬레이션)
+            arm_angle = phase
+            elbow = (int(shoulder[0] - 25 * np.cos(arm_angle)), int(shoulder[1] + 48 * np.sin(arm_angle)))
+            wrist = (int(elbow[0] - 35 * np.sin(arm_angle)), int(elbow[1] + 42 * np.sin(arm_angle)))
+
+            for p1, p2 in [(head, shoulder), (shoulder, hip), (hip, knee), (knee, ankle), (shoulder, elbow), (elbow, wrist)]:
+                cv2.line(canvas, p1, p2, (0, 235, 255), 4)
+            for p in [shoulder, elbow, wrist, hip, knee, ankle]:
+                cv2.circle(canvas, p, 6, (255, 110, 60), -1)
+
+            elbow_deg = 105.0 + 35.0 * np.cos(phase)
+            tilt_deg = 7.8 + 1.5 * np.sin(phase)
+            cv2.rectangle(canvas, (15, 15), (335, 105), (15, 25, 40), -1)
+            cv2.putText(canvas, "DEMO | Freestyle Swimming", (25, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 235, 255), 2)
+            cv2.putText(canvas, f"Pull Elbow: {elbow_deg:.1f} deg", (25, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+            cv2.putText(canvas, f"Streamline Tilt: {tilt_deg:.1f} deg", (25, 95), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (130, 255, 160), 2)
+
+        elif sport == "running":
+            cv2.line(canvas, (40, 295), (480, 295), (90, 100, 115), 2)
+            bounce = int(10 * abs(np.sin(phase)))
+            hip = (255, 175 - bounce)
+            shoulder = (268, 100 - bounce)
+            head = (273, 72 - bounce)
+
+            # 앞다리 / 뒷다리 교차 주행
+            knee_f = (int(255 + 42 * np.sin(phase)), int(232 - bounce - 15 * max(0, np.sin(phase))))
+            ankle_f = (int(knee_f[0] - 18 * np.cos(phase)), int(288 - 25 * max(0, np.sin(phase))))
+            knee_b = (int(255 - 42 * np.sin(phase)), int(232 - bounce - 15 * max(0, -np.sin(phase))))
+            ankle_b = (int(knee_b[0] - 25 * max(0, -np.sin(phase))), int(288 - 30 * max(0, -np.sin(phase))))
+
+            cv2.line(canvas, hip, knee_b, (90, 160, 130), 3)
+            cv2.line(canvas, knee_b, ankle_b, (90, 160, 130), 3)
+            for p1, p2 in [(head, shoulder), (shoulder, hip), (hip, knee_f), (knee_f, ankle_f)]:
+                cv2.line(canvas, p1, p2, (100, 255, 140), 4)
+            for p in [shoulder, hip, knee_f, ankle_f]:
+                cv2.circle(canvas, p, 6, (255, 110, 60), -1)
+
+            strike_knee = 158.0 + 8.0 * np.cos(phase)
+            cv2.rectangle(canvas, (15, 15), (320, 105), (18, 30, 22), -1)
+            cv2.putText(canvas, "DEMO | Running Form", (25, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (100, 255, 140), 2)
+            cv2.putText(canvas, "Cadence: 176 SPM (Optimal)", (25, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+            cv2.putText(canvas, f"Strike Knee: {strike_knee:.1f} deg", (25, 95), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 210, 80), 2)
+
+        rgb = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB)
+        frames.append(Image.fromarray(rgb))
+
+    buf = io.BytesIO()
+    frames[0].save(buf, format="GIF", save_all=True, append_images=frames[1:], duration=65, loop=0)
+    return buf.getvalue()
+
+
+# --- 3. Hugging Face Private Dataset 수치 데이터 전송 모듈 ---
 def get_hf_client():
     hf_token = os.environ.get("HF_TOKEN", "").strip()
     repo_id = os.environ.get("HF_DATASET_REPO", "").strip()
@@ -72,7 +179,6 @@ def sync_csv_to_cloud(raw_df, summary_dict, sport, subject_id, session_label):
         sess = re.sub(r'[\\/*?:"<>|\s]+', "_", session_label.strip()) or "trial1"
         base_name = f"{sport}_{subj}_{sess}_{ts}.csv"
 
-        # 1) 프레임별 원본 수치 CSV 업로드
         raw_bytes = io.BytesIO(raw_df.to_csv(index=False).encode("utf-8-sig"))
         api.upload_file(
             path_or_fileobj=raw_bytes,
@@ -82,7 +188,6 @@ def sync_csv_to_cloud(raw_df, summary_dict, sport, subject_id, session_label):
             commit_message=f"Add raw CSV: {base_name}"
         )
 
-        # 2) 피험자당 1줄 핵심 요약 CSV 업로드
         summary_df = pd.DataFrame([summary_dict])
         summary_bytes = io.BytesIO(summary_df.to_csv(index=False).encode("utf-8-sig"))
         api.upload_file(
@@ -97,7 +202,7 @@ def sync_csv_to_cloud(raw_df, summary_dict, sport, subject_id, session_label):
         return False, f"클라우드 기록 중 오류 발생: {e}"
 
 
-# --- 3. MediaPipe 모델 초기화 ---
+# --- 4. MediaPipe 모델 초기화 ---
 MODEL_PATH = os.path.join(tempfile.gettempdir(), "pose_landmarker_lite.task")
 if not os.path.exists(MODEL_PATH):
     with st.spinner("MediaPipe 관절 추적 모델 파일을 초기화하는 중입니다..."):
@@ -270,7 +375,7 @@ def process_video(uploaded_file, sport, side_key):
                         streamline_tilt = calculate_horizontal_tilt(shoulder, ankle)
                         hip_align = calculate_angle(shoulder, hip, ankle)
                         is_pull = wrist[1] > shoulder[1]
-                        high_elbow_ok = is_pull and (85.0 <= elbow_angle <= 135.0)
+                        high_elbow_ok = is_pull and (85.0 <= elbow_angle <= 130.0)
 
                         cv2.rectangle(annotated, (15, 15), (390, 130), (15, 35, 55), -1)
                         cv2.putText(annotated, f"Elbow Angle: {elbow_angle:.1f} deg", (25, 48),
@@ -319,7 +424,6 @@ def process_video(uploaded_file, sport, side_key):
         out.release()
         progress_bar.empty()
     finally:
-        # 개인정보 및 초상권 보호를 위해 원본 업로드 영상 즉시 삭제
         if os.path.exists(tfile_path):
             os.remove(tfile_path)
 
@@ -330,23 +434,29 @@ def process_video(uploaded_file, sport, side_key):
     }
 
 
-# --- 4. 사이드바: 피험자 메타데이터 및 촬영 설정 ---
+# --- 5. 사이드바: 피험자 메타데이터 및 촬영 설정 ---
 with st.sidebar:
     role_badge = "👑 관리자(연구자) 모드" if st.session_state.get("role") == "admin" else "🎓 참여자(학생) 모드"
     st.caption(f"현재 접속 권한: **{role_badge}**")
 
     st.header("📋 피험자 및 측정 정보")
-    st.caption("입력한 정보는 CSV 수치 데이터와 함께 연구 저장소에 자동 기록됩니다.")
+    if st.session_state["subject_id"]:
+        st.success(f"등록된 피험자: **{st.session_state['subject_id']}**")
+        if st.button("↩️ 예시 화면으로 돌아가기 (학번 초기화)", use_container_width=True):
+            st.session_state["subject_id"] = ""
+            st.rerun()
+    else:
+        st.info("메인 화면에서 학번 또는 이름을 입력하면 분석 탭이 열립니다.")
 
-    subject_id = st.text_input("피험자 이름 또는 학번", placeholder="예: 5925240_김서준")
-    session_choice = st.selectbox(
-        "측정 회차 / 시점",
-        ["사전 측정 (Pre)", "사후 측정 (Post)", "1회차", "2회차", "3회차", "직접 입력"]
-    )
+    session_options = ["사전 측정 (Pre)", "사후 측정 (Post)", "1회차", "2회차", "3회차", "직접 입력"]
+    default_idx = session_options.index(st.session_state["session_label"]) if st.session_state["session_label"] in session_options else 0
+    session_choice = st.selectbox("측정 회차 / 시점", session_options, index=default_idx)
+
     if session_choice == "직접 입력":
         session_label = st.text_input("측정 회차 직접 입력", placeholder="예: 4주차_중간측정")
     else:
         session_label = session_choice
+    st.session_state["session_label"] = session_label
 
     measure_date = st.date_input("측정 일자", value=date.today())
 
@@ -368,13 +478,158 @@ with st.sidebar:
     if st.button("🔒 로그아웃 (화면 잠금)", use_container_width=True):
         st.session_state["authenticated"] = False
         st.session_state["role"] = None
+        st.session_state["subject_id"] = ""
         st.rerun()
 
-# --- 5. 메인 헤더 및 탭 구성 ---
+
+# --- 6. 메인 헤더 ---
 st.title("🏅 AI 스포츠 관절 움직임 · 생체역학 통합 분석기")
-display_subj = subject_id.strip() if subject_id.strip() else "미입력"
+
+# ==============================================================================
+# [모드 A] 학번·이름 입력 전: 직관적인 예시 영상 및 시각 자료 온보딩 첫 페이지
+# ==============================================================================
+if not st.session_state["subject_id"].strip():
+    st.markdown("별도의 장비나 앱 설치 없이 **측면 운동 영상**만으로 관절 각도와 자세 안정성을 정량 분석하는 AI 플랫폼입니다.")
+
+    # 메인 화면 학번/이름 입력 박스 (모바일·PC 즉시 접근용)
+    with st.container(border=True):
+        st.markdown("### ✍️ 1단계: 피험자 정보를 입력하고 분석 시작하기")
+        st.caption("학번 또는 이름을 입력하면 아래 예시 안내가 닫히고 실제 영상 분석 화면으로 전환됩니다.")
+        with st.form("onboarding_start_form"):
+            col_in1, col_in2, col_btn = st.columns([2, 1.5, 1])
+            with col_in1:
+                input_subj = st.text_input(
+                    "피험자 학번 또는 이름 (필수)",
+                    placeholder="예: 5925240_김서준",
+                    label_visibility="collapsed"
+                )
+            with col_in2:
+                input_sess = st.selectbox(
+                    "측정 회차",
+                    ["사전 측정 (Pre)", "사후 측정 (Post)", "1회차", "2회차", "3회차"],
+                    label_visibility="collapsed"
+                )
+            with col_btn:
+                start_btn = st.form_submit_button("분석 시작하기 🚀", type="primary", use_container_width=True)
+
+            if start_btn:
+                if input_subj.strip():
+                    st.session_state["subject_id"] = input_subj.strip()
+                    st.session_state["session_label"] = input_sess
+                    st.rerun()
+                else:
+                    st.warning("피험자 학번 또는 이름을 먼저 입력해 주세요.")
+
+    st.divider()
+    st.markdown("### 🎬 2단계: AI 분석 예시 영상 및 결과 리포트 미리보기")
+    st.caption("영상을 업로드하면 아래와 같이 관절 뼈대가 자동 추적되며 핵심 생체역학 수치와 교정 피드백이 산출됩니다.")
+
+    demo_t1, demo_t2, demo_t3 = st.tabs(["🏋️ 스쿼트 분석 예시", "🏊 수영 분석 예시", "🏃 러닝 분석 예시"])
+
+    with demo_t1:
+        c_vid, c_res = st.columns([1.05, 1.15])
+        with c_vid:
+            st.markdown("**[예시 영상] 스쿼트 관절 뼈대 및 깊이 실시간 추적**")
+            if os.path.exists("sample_squat.mp4"):
+                st.video("sample_squat.mp4")
+            else:
+                st.image(generate_demo_gif("squat"), use_container_width=True)
+        with c_res:
+            st.markdown("**[출력 예시] 스쿼트 핵심 지표 및 시계열 그래프**")
+            m1, m2, m3 = st.columns(3)
+            m1.metric("총 수행 횟수", "5 회")
+            m2.metric("최저 무릎 내각", "88.4°", delta="적정 깊이 달성", delta_color="inverse")
+            m3.metric("최대 상체 경사", "24.2°", delta="안정적 코어", delta_color="inverse")
+
+            t_arr = np.linspace(0, 6, 40)
+            sample_squat_df = pd.DataFrame({
+                "무릎 내각(°)": 130 + 42 * np.cos(t_arr * 2),
+                "상체 경사(°)": 18 - 10 * np.cos(t_arr * 2)
+            }, index=np.round(t_arr, 2))
+            st.line_chart(sample_squat_df, height=190)
+            st.success("**[피드백 예시]** 최저 무릎 각도 88.4°로 대퇴부가 지면과 평행 이하까지 안정적으로 하강했습니다.")
+
+    with demo_t2:
+        c_vid, c_res = st.columns([1.05, 1.15])
+        with c_vid:
+            st.markdown("**[예시 영상] 자유형 하이엘보우 및 수평 유선형 추적**")
+            if os.path.exists("sample_swim.mp4"):
+                st.video("sample_swim.mp4")
+            else:
+                st.image(generate_demo_gif("swimming"), use_container_width=True)
+        with c_res:
+            st.markdown("**[출력 예시] 수영 핵심 지표 및 시계열 그래프**")
+            m1, m2, m3 = st.columns(3)
+            m1.metric("풀 최소 팔꿈치 각도", "102.5°", delta="이상적 캐치 각도")
+            m2.metric("하이엘보우 유지율", "78.4%")
+            m3.metric("평균 수평 기울기", "8.2°", delta="유선형 양호", delta_color="inverse")
+
+            t_arr = np.linspace(0, 6, 40)
+            sample_swim_df = pd.DataFrame({
+                "팔꿈치 각도(°)": 125 + 30 * np.sin(t_arr * 2.5),
+                "수평 기울기(°)": 8.2 + 1.8 * np.cos(t_arr * 2.5)
+            }, index=np.round(t_arr, 2))
+            st.line_chart(sample_swim_df, height=190)
+            st.success("**[피드백 예시]** 풀 동작 시 팔꿈치 각도가 102.5°로 형성되어 추진 면적이 효과적으로 확보되었습니다.")
+
+    with demo_t3:
+        c_vid, c_res = st.columns([1.05, 1.15])
+        with c_vid:
+            st.markdown("**[예시 영상] 러닝 케이던스 및 착지 무릎 굴곡 추적**")
+            if os.path.exists("sample_run.mp4"):
+                st.video("sample_run.mp4")
+            else:
+                st.image(generate_demo_gif("running"), use_container_width=True)
+        with c_res:
+            st.markdown("**[출력 예시] 러닝 핵심 지표 및 시계열 그래프**")
+            m1, m2, m3 = st.columns(3)
+            m1.metric("추정 케이던스", "176 SPM", delta="이상적 보수")
+            m2.metric("착지 시 무릎 내각", "158.0°", delta="충격 흡수 양호", delta_color="inverse")
+            m3.metric("상하 진동 비율", "13.5%", delta="에너지 효율 우수", delta_color="inverse")
+
+            t_arr = np.linspace(0, 6, 40)
+            sample_run_df = pd.DataFrame({
+                "무릎 내각(°)": 142 + 24 * np.sin(t_arr * 5)
+            }, index=np.round(t_arr, 2))
+            st.line_chart(sample_run_df, height=190)
+            st.info("**[피드백 예시]** 착지 시 무릎이 158.0°로 자연스럽게 굴곡되어 지면 충격을 효과적으로 분산하고 있습니다.")
+
+    st.divider()
+    st.markdown("### 📸 3단계: 정확한 AI 인식을 위한 촬영 가이드")
+    g1, g2, g3 = st.columns(3)
+    with g1:
+        with st.container(border=True):
+            st.markdown("#### 1️⃣ 측면 90° 전신 촬영")
+            st.write("카메라가 피험자의 **왼쪽 또는 오른쪽 옆모습**을 향하도록 두고, 머리부터 발끝까지 전신이 화면 안에 들어오게 촬영하세요.")
+    with g2:
+        with st.container(border=True):
+            st.markdown("#### 2️⃣ 권장 영상 길이 및 화질")
+            st.write("스마트폰 기본 카메라(**1080p FHD, 10~30초**) 촬영을 권장합니다. 1인 단독으로 화면에 나오도록 촬영하면 정확도가 높아집니다.")
+    with g3:
+        with st.container(border=True):
+            st.markdown("#### 3️⃣ 원본 영상 자동 파기 보안")
+            st.write("업로드된 영상 파일은 관절 좌표 추출 즉시 **서버에서 자동 삭제**되며, 비식별 각도 수치(CSV)만 안전하게 기록됩니다.")
+
+    if st.session_state.get("role") == "admin":
+        st.divider()
+        st.info("👑 관리자 계정으로 로그인되어 있습니다. 학번을 입력해 분석 탭으로 들어가거나, 아래에서 누적 데이터를 바로 조회할 수 있습니다.")
+
+    st.stop()
+
+
+# ==============================================================================
+# [모드 B] 학번·이름 입력 완료 후: 기본 3종목 분석 인터페이스
+# ==============================================================================
+display_subj = st.session_state["subject_id"].strip()
 display_sess = session_label.strip() if session_label.strip() else "1회차"
-st.info(f"📌 **현재 기록 대상:** 피험자 **{display_subj}** | 측정 회차 **{display_sess}** | 일자 **{measure_date}** (좌측 사이드바에서 수정 가능)")
+
+top_info_col, top_btn_col = st.columns([4, 1.2])
+with top_info_col:
+    st.info(f"📌 **현재 기록 대상:** 피험자 **{display_subj}** | 측정 회차 **{display_sess}** | 일자 **{measure_date}** | 방향 **{'왼쪽' if '왼쪽' in side_choice else '오른쪽'} 측면**")
+with top_btn_col:
+    if st.button("↩️ 예시 화면 보기", use_container_width=True):
+        st.session_state["subject_id"] = ""
+        st.rerun()
 
 if st.session_state.get("role") == "admin":
     tab_squat, tab_swim, tab_run, tab_admin = st.tabs([
@@ -398,7 +653,7 @@ with tab_squat:
 
     if squat_file is not None:
         raw_df, out_path, meta = process_video(squat_file, "squat", side_choice)
-        df = attach_metadata(raw_df, subject_id, session_label, "squat", side_choice, measure_date)
+        df = attach_metadata(raw_df, display_subj, display_sess, "squat", side_choice, measure_date)
 
         if not df.empty:
             rep_count = meta["rep_count"]
@@ -421,7 +676,7 @@ with tab_squat:
                 "run_avg_strike_knee": None,
                 "run_vert_osc_ratio": None,
             }
-            synced, sync_msg = sync_csv_to_cloud(df, summary_row, "squat", subject_id, session_label)
+            synced, sync_msg = sync_csv_to_cloud(df, summary_row, "squat", display_subj, display_sess)
             if synced:
                 st.success(f"☁️ {sync_msg}")
             else:
@@ -432,7 +687,7 @@ with tab_squat:
             c2.metric("최저 무릎 내각 (깊이)", f"{min_knee:.1f}°",
                       delta="적정 깊이 달성" if min_knee <= 95 else "깊이 부족", delta_color="inverse")
             c3.metric("최대 상체 전방 경사", f"{max_lean:.1f}°",
-                      delta="안정적 코어" if max_lean <= 35 else "상체 과도 숙임", delta_color="inverse")
+                      delta="안정적 코어" if max_lean <= 38 else "상체 과도 숙임", delta_color="inverse")
 
             st.markdown("#### 시계열 관절 각도 변화 추이")
             st.line_chart(df.set_index("time_sec")[["knee_angle", "torso_lean"]])
@@ -463,7 +718,7 @@ with tab_squat:
                 st.download_button(
                     "내 분석 데이터 CSV 다운로드",
                     df.to_csv(index=False).encode("utf-8-sig"),
-                    file_name=make_safe_filename("squat", subject_id, session_label, "csv"),
+                    file_name=make_safe_filename("squat", display_subj, display_sess, "csv"),
                     mime="text/csv",
                     key="squat_csv"
                 )
@@ -472,7 +727,7 @@ with tab_squat:
                     st.download_button(
                         "내 관절 오버레이 영상 다운로드 (MP4)",
                         f,
-                        file_name=make_safe_filename("squat", subject_id, session_label, "mp4"),
+                        file_name=make_safe_filename("squat", display_subj, display_sess, "mp4"),
                         mime="video/mp4",
                         key="squat_mp4"
                     )
@@ -486,7 +741,7 @@ with tab_swim:
 
     if swim_file is not None:
         raw_df, out_path, _ = process_video(swim_file, "swimming", side_choice)
-        df = attach_metadata(raw_df, subject_id, session_label, "swimming", side_choice, measure_date)
+        df = attach_metadata(raw_df, display_subj, display_sess, "swimming", side_choice, measure_date)
 
         if not df.empty:
             pull_df = df[df["is_pull_phase"]]
@@ -510,7 +765,7 @@ with tab_swim:
                 "run_avg_strike_knee": None,
                 "run_vert_osc_ratio": None,
             }
-            synced, sync_msg = sync_csv_to_cloud(df, summary_row, "swimming", subject_id, session_label)
+            synced, sync_msg = sync_csv_to_cloud(df, summary_row, "swimming", display_subj, display_sess)
             if synced:
                 st.success(f"☁️ {sync_msg}")
             else:
@@ -545,7 +800,7 @@ with tab_swim:
                 st.download_button(
                     "내 분석 데이터 CSV 다운로드",
                     df.to_csv(index=False).encode("utf-8-sig"),
-                    file_name=make_safe_filename("swimming", subject_id, session_label, "csv"),
+                    file_name=make_safe_filename("swimming", display_subj, display_sess, "csv"),
                     mime="text/csv",
                     key="swim_csv"
                 )
@@ -554,7 +809,7 @@ with tab_swim:
                     st.download_button(
                         "내 관절 오버레이 영상 다운로드 (MP4)",
                         f,
-                        file_name=make_safe_filename("swimming", subject_id, session_label, "mp4"),
+                        file_name=make_safe_filename("swimming", display_subj, display_sess, "mp4"),
                         mime="video/mp4",
                         key="swim_mp4"
                     )
@@ -568,7 +823,7 @@ with tab_run:
 
     if run_file is not None:
         raw_df, out_path, _ = process_video(run_file, "running", side_choice)
-        df = attach_metadata(raw_df, subject_id, session_label, "running", side_choice, measure_date)
+        df = attach_metadata(raw_df, display_subj, display_sess, "running", side_choice, measure_date)
 
         if len(df) > 10:
             l_y = df["left_ankle_y"].rolling(window=3, center=True).mean().bfill().ffill()
@@ -604,7 +859,7 @@ with tab_run:
                 "run_avg_strike_knee": round(avg_strike_knee, 2),
                 "run_vert_osc_ratio": round(vert_osc_ratio, 2),
             }
-            synced, sync_msg = sync_csv_to_cloud(df, summary_row, "running", subject_id, session_label)
+            synced, sync_msg = sync_csv_to_cloud(df, summary_row, "running", display_subj, display_sess)
             if synced:
                 st.success(f"☁️ {sync_msg}")
             else:
@@ -638,7 +893,7 @@ with tab_run:
                 st.download_button(
                     "내 분석 데이터 CSV 다운로드",
                     df.to_csv(index=False).encode("utf-8-sig"),
-                    file_name=make_safe_filename("running", subject_id, session_label, "csv"),
+                    file_name=make_safe_filename("running", display_subj, display_sess, "csv"),
                     mime="text/csv",
                     key="run_csv"
                 )
@@ -647,7 +902,7 @@ with tab_run:
                     st.download_button(
                         "내 관절 오버레이 영상 다운로드 (MP4)",
                         f,
-                        file_name=make_safe_filename("running", subject_id, session_label, "mp4"),
+                        file_name=make_safe_filename("running", display_subj, display_sess, "mp4"),
                         mime="video/mp4",
                         key="run_mp4"
                     )
@@ -661,7 +916,7 @@ if tab_admin is not None:
         api, repo_id = get_hf_client()
 
         if api is None:
-            st.warning("Hugging Face Secrets에 `HF_TOKEN`과 `HF_DATASET_REPO`가 아직 등록되지 않았습니다. 아래 안내에 따라 등록하면 모든 사용자의 CSV 결과가 이곳에 실시간으로 집계됩니다.")
+            st.warning("Streamlit Secrets에 `HF_TOKEN`과 `HF_DATASET_REPO`가 아직 등록되지 않았습니다.")
         else:
             if st.button("🔄 최신 누적 데이터 불러오기", type="primary"):
                 st.cache_data.clear()
